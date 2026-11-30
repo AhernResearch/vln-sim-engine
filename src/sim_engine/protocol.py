@@ -72,13 +72,15 @@ class RetraceCommand(StrictModel):
     """Drive back along the session's own executed path.
 
     The target is where leg ``leg_id`` ended, or the pose at ``event_index`` (0 is the
-    start). Exactly one of the two is given.
+    start). Exactly one of the two is given. When ``restore_heading`` is true (default),
+    the controller also turns in place at the destination to restore the target pose's yaw.
     """
 
     kind: Literal["retrace"]
     leg_id: Annotated[StrictInt, Field(ge=1)] | None = None
     event_index: Annotated[StrictInt, Field(ge=0)] | None = None
     max_actions: LegActions = 200
+    restore_heading: bool = True
 
     @model_validator(mode="after")
     def one_target(self):

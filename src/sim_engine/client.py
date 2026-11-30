@@ -25,7 +25,7 @@ def history_indices(anchor):
 class EngineClient:
     def __init__(self, sim_url, policy_url, *, timeout=180):
         self.sim_url, self.policy_url = sim_url.rstrip("/"), policy_url.rstrip("/")
-        self.http = httpx.AsyncClient(timeout=timeout)
+        self.http = httpx.AsyncClient(timeout=timeout, trust_env=False)
 
     async def close(self):
         await self.http.aclose()

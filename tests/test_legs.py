@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +15,9 @@ from sim_engine.backends.contracts import Capture
 from sim_engine.config import Dataset, Legs, Physics, VelocityLimits
 from sim_engine.core.process import WorkerError
 from sim_engine.navigation import point_goal
+from sim_engine.navigation.planners import NavMeshPlanners
 from sim_engine.navigation.point_goal import TargetRejected
+from sim_engine.navigation.pose import wrap
 from sim_engine.pool import SessionPool
 from sim_engine.protocol import StepRequest
 from sim_engine.session import Conflict, Session
@@ -209,6 +212,33 @@ def test_ground_point_snaps_within_radius_and_names_the_rejection(monkeypatch):
                                 Legs(snap_radius=0))
 
 
+def test_ground_point_snaps_downward_to_highest_floor_and_ignores_ceiling_or_side(monkeypatch):
+    depth = np.ones((101, 201), np.float32)
+    safe = np.zeros(depth.shape, bool)
+    # Two floor pixels below (100, 45): y=65 (closer to landmark) and y=80 (closer to feet).
+    safe[65, 102] = True
+    safe[80, 100] = True
+    goals = np.zeros((*depth.shape, 3), np.float32)
+    goals[65, 102] = [1, 0, -3]
+    goals[80, 100] = [0, 0, -1]
+    stats = {"visible_floor_candidates": 0, "rejection_counts": {}}
+    monkeypatch.setattr(point_goal, "safe_floor_mask",
+                        lambda *a, **k: (safe, goals, np.full(depth.shape, 0.3), stats))
+    legs = Legs()
+    # Click on landmark at y=450 (py=45): misses radius, snaps downward to y=65 (not y=80).
+    snapped = point_goal.ground_point(depth, None, None, [0, 0, 0], None, None, (500, 450), legs)
+    assert snapped["snap_mode"] == "downward"
+    assert snapped["grounded_pixel_xy"] == [102, 65]
+    assert snapped["snap_dy_px"] == 20 and snapped["snap_dx_px"] == 2
+    assert snapped["goal"] == [1.0, 0.0, -3.0]
+    # Ceiling click (y=100 < downward_snap_min_y=250) must still be rejected.
+    with pytest.raises(TargetRejected, match="not visible floor"):
+        point_goal.ground_point(depth, None, None, [0, 0, 0], None, None, (500, 100), legs)
+    # Far sideways click (x=350 -> px=70, |dx|=32 > half_width=8) must not cross into another corridor.
+    with pytest.raises(TargetRejected, match="not visible floor"):
+        point_goal.ground_point(depth, None, None, [0, 0, 0], None, None, (350, 450), legs)
+
+
 def test_metrics_carry_the_goal_and_reference_route_for_evaluation(session):
     reference = session.metrics()["reference"]
     assert reference["goal"] == session.episode["goals"][0]["position"]
@@ -278,3 +308,75 @@ def test_session_flow_fails_when_no_pixel_grounds_and_does_not_move(session):
 def test_session_flow_rejects_privileged_fields_in_replies(session):
     with pytest.raises(AssertionError, match=r"privileged fields: \['\$\.goal'\]"):
         flow_report(session, leak=True)
+
+
+def test_retrace_restores_original_heading_by_default(session):
+    session.targets[(500, 800)] = [0.0, 0.0, -1.0]
+    session.targets[(500, 700)] = [0.0, 0.0, -2.0]
+    point(session, "p1", (500, 800))
+    leg1_yaw = session.env.pose().yaw
+    point(session, "p2", (500, 700))
+    leg = step(session, "r1", {"kind": "retrace", "leg_id": 1})["leg"]
+    assert leg["status"] == "reached"
+    assert session.env.position()[2] == pytest.approx(-1.0, abs=0.15)
+    assert math.degrees(abs(wrap(session.env.pose().yaw - leg1_yaw))) <= 3.1
+    assert session.metrics()["legs"][-1]["private"]["final_heading_error_deg"] <= 3.1
+
+
+def test_retrace_can_skip_heading_restoration(session):
+    session.targets[(500, 800)] = [0.0, 0.0, -1.0]
+    session.targets[(500, 700)] = [0.0, 0.0, -2.0]
+    point(session, "p1", (500, 800))
+    leg1_yaw = session.env.pose().yaw
+    point(session, "p2", (500, 700))
+    leg = step(session, "r1", {"kind": "retrace", "leg_id": 1, "restore_heading": False})["leg"]
+    assert leg["status"] == "reached"
+    assert math.degrees(abs(wrap(session.env.pose().yaw - leg1_yaw))) > 150.0
+
+
+def test_retrace_turns_in_place_when_at_same_position_with_different_heading(session):
+    start_yaw = session.env.pose().yaw
+    for i in range(6):
+        velocity(session, f"t{i}", linear=0.0, angular=1.0)
+    assert math.degrees(abs(wrap(session.env.pose().yaw - start_yaw))) > 60.0
+    leg = step(session, "r0", {"kind": "retrace", "event_index": 0})["leg"]
+    assert leg["status"] == "reached"
+    assert math.degrees(abs(wrap(session.env.pose().yaw - start_yaw))) <= 3.1
+
+
+def test_retrace_shortcuts_revisited_loops_instead_of_replaying_detours(session):
+    # Visit A(0) -> B(-1) -> return A(0) -> C(-2) -> return A(0) -> B(-1), then return to A(0).
+    # Without loop shortcutting, returning to event 0 replays all earlier loops (~6+ m).
+    session.targets[(500, 800)] = [0.0, 0.0, -1.0]
+    session.targets[(500, 700)] = [0.0, 0.0, -2.0]
+    point(session, "p1", (500, 800))
+    step(session, "r1", {"kind": "retrace", "event_index": 0})
+    point(session, "p2", (500, 700))
+    step(session, "r2", {"kind": "retrace", "event_index": 0})
+    point(session, "p3", (500, 800))
+    leg = step(session, "r3", {"kind": "retrace", "event_index": 0})["leg"]
+    assert leg["status"] == "reached"
+    assert leg["distance_m"] < 1.6
+    assert session.env.position()[2] == pytest.approx(0.0, abs=0.15)
+
+
+def test_navmesh_planners_uses_three_tier_narrow_doorway_ladder():
+    class _DummyPathfinder:
+        pass
+
+    pf = _DummyPathfinder()
+    narrow = NavMeshPlanners(pf, 0.02)
+    assert [(p.profile.clearance_m, p.profile.grid_m, p.profile.edge_sample_m) for p in narrow.planners] == [
+        (0.15, 0.10, 0.025),
+        (0.05, 0.05, 0.025),
+        (0.02, 0.03, 0.015),
+    ]
+    assert narrow.guard.profile.clearance_m == 0.02
+    assert narrow.guard.profile.edge_sample_m == 0.0125
+
+    standard = NavMeshPlanners(pf, 0.05)
+    assert [(p.profile.clearance_m, p.profile.grid_m) for p in standard.planners] == [
+        (0.15, 0.10),
+        (0.05, 0.05),
+    ]
+    assert standard.guard.profile.clearance_m == 0.05

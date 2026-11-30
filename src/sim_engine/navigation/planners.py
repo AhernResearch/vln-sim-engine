@@ -22,9 +22,15 @@ class NavMeshPlanners:
         self.queries = NavMeshQueries(pathfinder)
         self.planner = self._planner(profile)
         self.planners = [self.planner]
-        if minimum_clearance_m < profile.clearance_m:
+        if minimum_clearance_m < 0.05 < profile.clearance_m:
             self.planners.append(self._planner(
-                replace(profile, clearance_m=minimum_clearance_m, grid_m=min(profile.grid_m, 0.05))))
+                replace(profile, clearance_m=0.05, grid_m=min(profile.grid_m, 0.05))))
+        if minimum_clearance_m < profile.clearance_m:
+            grid_m = min(profile.grid_m, 0.03 if minimum_clearance_m < 0.05 else 0.05)
+            edge_sample_m = min(profile.edge_sample_m, grid_m / 2)
+            self.planners.append(self._planner(
+                replace(profile, clearance_m=minimum_clearance_m, grid_m=grid_m,
+                        edge_sample_m=edge_sample_m)))
         self.guard = self._planner(
             replace(profile, clearance_m=minimum_clearance_m, edge_sample_m=0.0125))
 

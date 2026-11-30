@@ -17,8 +17,10 @@ from sim_engine.navigation.budget import PlanningContext, PlanningStopped
 from sim_engine.navigation.driving import StepHooks, follow
 from sim_engine.navigation.guidance import plan_with_preferences
 from sim_engine.navigation.point_goal import TargetRejected, Unreachable, ground_point, intrinsics
-from sim_engine.navigation.pose import next_action, reached, to_world
+from sim_engine.navigation.pose import next_action, reached, to_world, wrap
 from sim_engine.navigation.tracking import at_time_step, expert_profile, make_tracker
+
+HEADING_TOLERANCE_RAD = math.radians(3.0)
 
 
 class CommandRejected(ValueError):
@@ -32,6 +34,7 @@ class Executed:
     collided: bool
     snapshot: Any = None
     position: Any = None
+    yaw: float | None = None
 
 
 @dataclass(frozen=True)
@@ -70,7 +73,8 @@ class WaypointController(Controller):
             image, collided = env.step(action)
             executed.append(Executed(action, image, collided,
                                      env.capture(),
-                                     env.position()))
+                                     env.position(),
+                                     float(env.pose().yaw)))
         return Outcome(executed)
 
 
@@ -100,7 +104,8 @@ class VelocityController(Controller):
             linear, math.radians(angular_dps), limits.time_step_s, physics.allow_sliding
         )
         action = {"linear_mps": linear, "angular_rps": math.radians(angular_dps)}
-        return Outcome([Executed(action, image, collided, env.capture(), env.position())])
+        return Outcome([Executed(action, image, collided, env.capture(), env.position(),
+                                 float(env.pose().yaw))])
 
 
 class LegController(Controller):
@@ -127,7 +132,21 @@ class LegController(Controller):
             return Outcome([], {"kind": self.kind, "status": error.status, "reason": str(error),
                                 "private": error.private})
         budget = min(command.max_actions, remaining)
-        executed, status, detail = drive(env, physics, path, profile, budget)
+        if len(path) >= 2:
+            executed, status, detail = drive(env, physics, path, profile, budget)
+        else:
+            executed, status, detail = [], "arrived", None
+        target_yaw = private.get("target_yaw")
+        if status == "arrived" and target_yaw is not None:
+            turn_steps, status, turn_detail = align_heading(
+                env, physics, target_yaw, profile, budget - len(executed)
+            )
+            executed.extend(turn_steps)
+            if turn_detail is not None:
+                detail = turn_detail
+            private["final_heading_error_deg"] = round(
+                math.degrees(abs(wrap(target_yaw - env.pose().yaw))), 3
+            )
         if status == "arrived":
             status = ("reached" if math.dist(env.position(), goal) <= legs.reached_tolerance_m
                       else "stopped_short")
@@ -152,7 +171,8 @@ class _RecordExecuted(StepHooks):
 
     def executed(self, step, command, image, collided, cross_track):
         action = {"linear_mps": command["linear_mps"], "angular_rps": command["angular_rps"]}
-        self.steps.append(Executed(action, image, collided, self.env.capture(), self.env.position()))
+        self.steps.append(Executed(action, image, collided, self.env.capture(), self.env.position(),
+                                   float(self.env.pose().yaw)))
 
 
 def drive(env, physics, path, profile, budget):
@@ -161,6 +181,27 @@ def drive(env, physics, path, profile, budget):
     walk = follow(env, make_tracker(path, profile), lambda c: env.velocity_step(
         c["linear_mps"], c["angular_rps"], profile.dt_s, physics.allow_sliding), budget, record)
     return record.steps, walk.status, walk.detail
+
+
+def align_heading(env, physics, target_yaw: float, profile, budget: int):
+    """Turn in place with velocity commands until yaw matches ``target_yaw``."""
+    limits = physics.velocity
+    max_omega = profile.omega_max_rps
+    if limits is not None:
+        max_omega = min(max_omega, math.radians(max(abs(limits.angular_dps[0]), abs(limits.angular_dps[1]))))
+    steps: list[Executed] = []
+    for _ in range(max(0, budget)):
+        error = wrap(target_yaw - env.pose().yaw)
+        if abs(error) <= HEADING_TOLERANCE_RAD:
+            return steps, "arrived", None
+        angular_rps = max(-max_omega, min(max_omega, error / profile.dt_s))
+        image, collided = env.velocity_step(0.0, angular_rps, profile.dt_s, physics.allow_sliding)
+        action = {"linear_mps": 0.0, "angular_rps": angular_rps}
+        steps.append(Executed(action, image, collided, env.capture(), env.position(),
+                              float(env.pose().yaw)))
+    if abs(wrap(target_yaw - env.pose().yaw)) <= HEADING_TOLERANCE_RAD:
+        return steps, "arrived", None
+    return steps, "budget", "ran out of steps restoring heading"
 
 
 class PointGoalController(LegController):
@@ -199,6 +240,41 @@ class PointGoalController(LegController):
         return plan["path"], plan["fixed_goal"], private
 
 
+RETRACE_SHORTCUT_M = 0.25
+
+
+def shortcut_retrace_path(positions: list[list[float]], shortcut_m: float = RETRACE_SHORTCUT_M) -> list[list[float]]:
+    """Trim revisited loops from a reversed trajectory without leaving already-visited ground.
+
+    Only jumps between two historical poses within ``shortcut_m`` in 3D (conservative enough not
+    to cross walls or floors), then downsamples at 0.05 m while preserving start and end.
+    """
+    if not positions:
+        return []
+    pruned: list[list[float]] = []
+    index, last = 0, len(positions) - 1
+    while index <= last:
+        point = positions[index]
+        pruned.append(list(point))
+        if index == last:
+            break
+        furthest = index
+        for candidate in range(last, index, -1):
+            if math.dist(point, positions[candidate]) <= shortcut_m:
+                furthest = candidate
+                break
+        index = furthest + 1
+    if math.dist(pruned[-1], positions[-1]) > 1e-6:
+        pruned.append(list(positions[-1]))
+    path: list[list[float]] = []
+    for point in pruned:
+        if not path or math.dist(point, path[-1]) >= 0.05:
+            path.append(point)
+    if len(path) >= 1 and math.dist(path[-1], pruned[-1]) > 1e-6:
+        path.append(pruned[-1])
+    return path
+
+
 class RetraceController(LegController):
     kind = "retrace"
 
@@ -212,12 +288,15 @@ class RetraceController(LegController):
                 raise TargetRejected("there is no leg with that id")
             end = session.legs[command.leg_id - 1]["end_event_index"]
             private = {"retrace_of_leg": command.leg_id}
-        path = []
-        for point in reversed(session.positions[end:]):
-            if not path or math.dist(point, path[-1]) >= 0.05:
-                path.append(list(point))
+        target_yaw = session.yaws[end] if command.restore_heading else None
+        if target_yaw is not None:
+            private["target_yaw"] = target_yaw
+        raw_reversed = [list(point) for point in reversed(session.positions[end:])]
+        path = shortcut_retrace_path(raw_reversed)
         if len(path) < 2:
-            raise TargetRejected("the robot is already where that was")
+            if target_yaw is None or abs(wrap(target_yaw - env.pose().yaw)) <= HEADING_TOLERANCE_RAD:
+                raise TargetRejected("the robot is already where that was")
+            return [list(session.positions[end])], list(session.positions[end]), private
         return path, path[-1], private
 
 

@@ -40,7 +40,7 @@ class Session:
         self.task = task_of(settings, episode)
         self.max_actions = settings.simulation.max_actions_of(episode.get("_dataset"))
         self.physics = environment.physics
-        self.frames, self.actions, self.positions, self.predictions = [], [], [], []
+        self.frames, self.actions, self.positions, self.yaws, self.predictions = [], [], [], [], []
         self.collisions = self.stalled = 0
         self.termination = None
         self.replies = {}
@@ -60,6 +60,7 @@ class Session:
         session._geometry = geometry
         session._store(image)
         session.positions.append(environment.position())
+        session.yaws.append(float(environment.pose().yaw))
         return session
 
     def observe(self, request_id):
@@ -171,6 +172,7 @@ class Session:
             self._store(item.image, item.snapshot)
             self.actions.append(item.action)
             self.positions.append(item.position or self.env.position())
+            self.yaws.append(float(self.env.pose().yaw) if item.yaw is None else item.yaw)
             self.collisions += int(item.collided)
         end = len(self.actions)
         leg = None

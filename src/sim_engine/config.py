@@ -79,12 +79,15 @@ class Dataset(StrictModel):
 class Legs(StrictModel):
     """Geometry of planner-delegated legs (``point_goal`` and ``retrace`` commands)."""
 
-    snap_radius: float = Field(default=0.02, ge=0, le=0.1)  # fraction of image width
+    snap_radius: float = Field(default=0.045, ge=0, le=0.1)  # fraction of image width
+    downward_snap_max: float = Field(default=0.35, ge=0, le=0.6)  # fraction of image height
+    downward_snap_half_width: float = Field(default=0.04, ge=0, le=0.15)  # fraction of image width
+    downward_snap_min_y: int = Field(default=250, ge=0, le=1000)  # ignore ceiling clicks above this y
     horizontal_limit_m: float = Field(default=0.05, gt=0, le=0.05)
     vertical_limit_m: float = Field(default=0.2, gt=0, le=0.2)
     slope_degrees: float = Field(default=25.0, gt=0, le=30)
     same_level: bool = False
-    minimum_clearance_m: float = Field(default=0.05, gt=0)
+    minimum_clearance_m: float = Field(default=0.02, gt=0)
     start_adjustment_m: float = Field(default=0.25, ge=0, le=0.5)
     goal_radius_m: float = Field(default=0.08, gt=0)
     reached_tolerance_m: float = Field(default=0.15, gt=0)
